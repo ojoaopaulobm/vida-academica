@@ -63,7 +63,7 @@ const ceil1 = x => Math.ceil(x * 10 - 1e-9) / 10;
 const isPhone = () => matchMedia("(max-width: 560px)").matches;
 // links come from typed or imported data: only web addresses become clickable (no javascript: or data:)
 const safeUrl = s => { try { const u = new URL(String(s || "").trim()); return /^https?:$/.test(u.protocol) ? u.href : null; } catch { return null; } };
-const uid = () =>Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 const store = {
   get(k, d) { try { const v = localStorage.getItem("va:" + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem("va:" + k, JSON.stringify(v)); } catch {} }
