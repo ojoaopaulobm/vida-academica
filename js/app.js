@@ -7,8 +7,9 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt
 const pad = n => String(n).padStart(2, "0");
 const iso = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const parseIso = s => { if (!s || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return null; const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
-const TODAY = (() => { const d = new Date(); d.setHours(0, 0, 0, 0); return d; })();
-const TODAY_ISO = iso(TODAY);
+// "today" follows the clock: an app left open overnight moves to the new day (see refreshToday at boot)
+let TODAY = (() => { const d = new Date(); d.setHours(0, 0, 0, 0); return d; })();
+let TODAY_ISO = iso(TODAY);
 const daysUntil = s => { const d = parseIso(s); return d ? Math.round((d - TODAY) / 864e5) : null; };
 const WD = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"];
 const MES = ["janeiro","fevereiro","março","abril","maio","junho","julho","agosto","setembro","outubro","novembro","dezembro"];
@@ -60,23 +61,30 @@ const fmt = (n, min = 1, max = 2) => n == null || !isFinite(n) ? "—" : n.toLoc
 const num = v => { if (v == null) return null; const t = String(v).trim(); if (t === "") return null; const n = Number(t.replace(",", ".")); return isFinite(n) ? n : null; };
 const ceil1 = x => Math.ceil(x * 10 - 1e-9) / 10;
 const isPhone = () => matchMedia("(max-width: 560px)").matches;
-const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+// links come from typed or imported data: only web addresses become clickable (no javascript: or data:)
+const safeUrl = s => { try { const u = new URL(String(s || "").trim()); return /^https?:$/.test(u.protocol) ? u.href : null; } catch { return null; } };
+const uid = () =>Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 const store = {
   get(k, d) { try { const v = localStorage.getItem("va:" + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem("va:" + k, JSON.stringify(v)); } catch {} }
 };
 function parseDateInput(s) {
   s = String(s || "").trim(); if (!s) return null;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
-  const m = s.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?$/);
-  if (!m) return undefined;
-  const y = m[3] ? (m[3].length === 2 ? 2000 + +m[3] : +m[3]) : TODAY.getFullYear();
-  return `${y}-${pad(m[2])}-${pad(m[1])}`;
+  let y, mo, d;
+  const a = s.match(/^(\d{4})-(\d{2})-(\d{2})$/), m = s.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{2}|\d{4}))?$/);
+  if (a) [y, mo, d] = [+a[1], +a[2], +a[3]];
+  else if (m) { d = +m[1]; mo = +m[2]; y = m[3] ? (m[3].length === 2 ? 2000 + +m[3] : +m[3]) : TODAY.getFullYear(); }
+  else return undefined;
+  // reject dates that do not exist (31/02, month 13): the Date would roll over to another day
+  const dt = new Date(y, mo - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return undefined;
+  return iso(dt);
 }
 
 /* ---------- expression evaluator (no eval) ---------- */
 function compile(source) {
-  const src = String(source || "").replace(/(\d),(\d)/g, "$1.$2");
+  // decimal comma (8,5 → 8.5), but not the argument comma in max(N1,10): the number must not follow a name
+  const src = String(source || "").replace(/(^|[^A-Za-z0-9_.])(\d+),(\d)/g, "$1$2.$3");
   const re = /\s*(\d+(?:\.\d+)?|[A-Za-z_][A-Za-z0-9_]*|[-+*/()^,])/y;
   const toks = []; re.lastIndex = 0;
   while (re.lastIndex < src.length) {
@@ -209,8 +217,9 @@ const discById = id => list("disciplinas").find(d => d.id === id);
 const short = d => d.apelido || d.nome;
 const discName = id => { const d = discById(id); return d ? short(d) : "Geral"; };
 const isRec = a => a.tipo === "recuperacao";
-const CORES = { azul: "Azul", verde: "Verde", rosa: "Rosa", amarelo: "Amarelo", lilas: "Lilás", pessego: "Pêssego", menta: "Menta", grafite: "Grafite" };
-const COR_PADRAO = { "calculo-1": "azul", "poo": "verde", "estrutura-dados-1": "lilas", "arq-computadores": "pessego", "banco-dados-1": "amarelo", "topicos-comp-aplicada": "grafite", "transformacao-digital": "rosa" };
+// rosa, pêssego and amarelo read like the exam (red) and deadline (amber) colors, so the defaults avoid them
+const CORES = { azul: "Azul", verde: "Verde", indigo: "Índigo", turquesa: "Turquesa", lilas: "Lilás", menta: "Menta", grafite: "Grafite", rosa: "Rosa", amarelo: "Amarelo", pessego: "Pêssego" };
+const COR_PADRAO = { "calculo-1": "azul", "poo": "verde", "estrutura-dados-1": "lilas", "arq-computadores": "indigo", "banco-dados-1": "turquesa", "topicos-comp-aplicada": "grafite", "transformacao-digital": "menta" };
 function corOf(id) {
   const d = discById(id); if (d && CORES[d.cor]) return d.cor;
   if (COR_PADRAO[id]) return COR_PADRAO[id];
@@ -299,10 +308,12 @@ async function patchDoc(col, id, data) {
 let pend = null; /* { id, notas }: edits not yet confirmed by the store */
 const notasOf = d => (pend && pend.id === d.id ? pend.notas : d.notas) || {};
 async function saveNotas(id, notas) {
-  if (!DB) return;
+  if (!DB) { toast("Os dados não estão disponíveis nesta visualização."); throw new Error("no db"); }
   const ref = DB.collection("disciplinas").doc(id);
   return enqueue(ref.path, () => {
-    const cur = discById(id); if (!cur) return;
+    // look the subject up in every period, so switching period while a grade is pending does not drop it
+    const cur = (RAW.disciplinas || []).find(x => x.id === id) || discById(id);
+    if (!cur) { const e = new Error("Disciplina não encontrada; a nota não foi salva."); e.code = "missing"; throw e; }
     const { id: _i, _draft, ...rest } = cur;
     return ref.set({ ...rest, notas });
   }).catch(e => { toast(failMsg(e)); throw e; });
@@ -320,7 +331,10 @@ function toast(msg, undo) {
   t.className = "toast" + (bad ? " err" : ""); t.innerHTML = (bad ? ICON.alert : ICON.check) + "<span></span>"; t.lastChild.textContent = msg;
   if (undo) { const b = document.createElement("button"); b.type = "button"; b.className = "toast-act"; b.textContent = "Desfazer"; b.onclick = () => { t.hidden = true; clearTimeout(toastT); undo(); }; t.append(b); }
   t.onclick = e => { if (!e.target.closest(".toast-act")) { t.hidden = true; clearTimeout(toastT); } }; // a tap dismisses it
-  t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => t.hidden = true, undo ? 6000 : 3200);
+  // "Desfazer" gets time to be read and reached; hovering or focusing the toast holds it open
+  const ms = undo ? 10000 : 3200, arm = () => { clearTimeout(toastT); toastT = setTimeout(() => t.hidden = true, ms); };
+  t.onmouseenter = t.onfocusin = () => clearTimeout(toastT); t.onmouseleave = t.onfocusout = arm;
+  t.hidden = false; arm();
 }
 function banner(msg) { $("#banner").hidden = !msg; $("#banner-text").textContent = msg || ""; }
 
@@ -402,11 +416,17 @@ $("[data-skip]").addEventListener("click", e => { e.preventDefault(); const h = 
 let raf = 0;
 function schedule() { if (!raf) raf = requestAnimationFrame(() => { raf = 0; renderAll(); }); }
 function renderAll() {
-  // a re-render replaces the "Faltei" button that was just pressed, so hand focus back to its twin
-  const a = document.activeElement;
-  const fk = a && a.dataset && a.dataset.falta ? `[data-falta="${CSS.escape(a.dataset.falta)}"][data-fday="${CSS.escape(a.dataset.fday)}"]` : null;
+  // a re-render replaces the control that has focus (a "Faltei" button, an objective checkbox, a calendar day),
+  // so hand focus back to its twin in the new markup instead of letting it fall to <body>
+  const fk = focusKey(document.activeElement);
   renderPer(); renderHoje(); renderCalc(); renderOverview(); renderUpcoming(); renderCalendar(); renderTasks(); renderHub(); renderHours();
-  if (fk) $$(fk).find(el => el.offsetParent !== null)?.focus();
+  if (fk && !document.activeElement?.matches?.(fk)) { const el = $$(fk).find(x => x.offsetParent !== null); if (el && el !== document.activeElement) el.focus({ preventScroll: true }); }
+}
+function focusKey(a) {
+  if (!a || a === document.body || !a.closest || a.closest("dialog")) return null;
+  if (a.id) return `#${CSS.escape(a.id)}`;
+  const ds = Object.entries(a.dataset || {}); if (!ds.length) return null;
+  return a.tagName.toLowerCase() + ds.map(([k, v]) => `[data-${k.replace(/[A-Z]/g, m => "-" + m.toLowerCase())}="${CSS.escape(v)}"]`).join("");
 }
 const loading = c => S[c] == null && dbState === "loading";
 const loadingHtml = `<div class="skel" aria-busy="true"><span class="sr">Carregando…</span><i></i><i></i><i></i></div>`;
@@ -448,7 +468,7 @@ function nextBusyDay() {
 }
 function renderHoje() {
   $("#hoje-script").textContent = `${WD_FULL[TODAY.getDay()]}, ${TODAY.getDate()} de ${MES[TODAY.getMonth()]}`;
-  $("#hoje-label").textContent = `Hoje · ${shortDate(TODAY_ISO)}`;
+  $("#hoje-label").textContent = "Hoje"; // the page title already carries the date
   renderKpis(); renderWeek();
   if (loading("disciplinas")) { $("#hoje-day").innerHTML = $("#prox-day").innerHTML = loadingHtml; return; }
   $("#hoje-day").innerHTML = dayDetailHtml(TODAY_ISO, { head: false, empty: "Nenhuma aula ou prazo hoje." });
@@ -680,9 +700,24 @@ $("#calc").addEventListener("input", e => {
   if (!Object.keys(target[c]).length) delete target[c];
   renderResult(d, target);
   clearTimeout(gradeT);
-  const draft = structuredClone(target), id = d.id, ver = pend.ver;
-  gradeT = setTimeout(() => { saveNotas(id, draft).then(() => { toast("Nota salva"); if (pend && pend.id === id && pend.ver === ver) { const cur = discById(id); if (cur && JSON.stringify(cur.notas || {}) === JSON.stringify(draft)) { pend = null; renderCalc(); } else pend.saved = true; } }).catch(() => {}); }, 700);
+  gradeJob = { id: d.id, draft: structuredClone(target), ver: pend.ver };
+  gradeT = setTimeout(flushGrades, 700);
 });
+/* the debounced grade write; flushGrades() also runs at once when the page is hidden or closed, or the period changes */
+let gradeJob = null;
+function flushGrades() {
+  clearTimeout(gradeT); const job = gradeJob; if (!job) return; gradeJob = null;
+  const { id, draft, ver } = job;
+  saveNotas(id, draft).then(() => {
+    toast("Nota salva");
+    if (pend && pend.id === id && pend.ver === ver) { const cur = discById(id); if (cur && JSON.stringify(cur.notas || {}) === JSON.stringify(draft)) { pend = null; renderCalc(); } else pend.saved = true; }
+  }).catch(e => {
+    // the typed grade stays on screen, so say plainly that it is not stored yet
+    if (e && e.code === "missing") toast(e.message);
+  });
+}
+addEventListener("pagehide", flushGrades);
+document.addEventListener("visibilitychange", () => { if (document.hidden) flushGrades(); });
 $("#calc").addEventListener("click", e => {
   const b = e.target.closest("[data-disc]"); if (b) { ui.disc = b.dataset.disc; store.set("disc", ui.disc); calcKey = ""; renderCalc(); return; }
 });
@@ -740,7 +775,8 @@ $("#overview").addEventListener("click", e => {
 const TIPO_AVAL = { prova: "Prova", seminario: "Seminário", pratica: "Prática", trabalho: "Trabalho", recuperacao: "Recuperação" };
 const TIPO_DATA = { feriado: "Feriado", "sem-aula": "Sem aula", prazo: "Prazo acadêmico", semestre: "Semestre" };
 // study reviews already show up as the exam itself, so the calendar leaves them out
-const isRevisao = t => t.revisao === true || /^(revis|prepar)/i.test(t.titulo || "");
+// "Revisão…" and getting ready for an exam ("Preparar a avaliação/prova…") are reviews; "Preparar os slides" is a real deliverable and stays
+const isRevisao = t => t.revisao === true || /^revis|^prepar\S*\s+(?:(?:a|o|para)\s+)*(?:avalia|prova)/i.test(t.titulo || "");
 function itemsOn(day) {
   const out = [];
   for (const a of list("avaliacoes")) if (a.data === day) {
@@ -986,7 +1022,7 @@ function taskCard(t) {
     ${objs.length ? `<details class="objfold" data-objs="${esc(t.id)}" ${(ui.objOpen[t.id] ?? (!isPhone() && n != null && n <= 7)) ? "open" : ""}><summary class="prog"><span class="bar"><span style="width:${(feitos / objs.length) * 100}%"></span></span><span class="num">${feitos}/${objs.length}</span><span class="objfold-l">objetivos</span></summary>
     <div class="objs">${objs.map((o, i) => `<label class="obj ${o.feito ? "done" : ""}${tickCls(t.id, i)}"><span class="cbx"><input type="checkbox" data-task="${esc(t.id)}" data-obj="${i}" ${o.feito ? "checked" : ""}><svg class="ck" viewBox="0 0 20 20" aria-hidden="true"><path pathLength="1" d="M5.5 10.5l3 3.2 6-7"/></svg></span><span class="ot"><span>${esc(o.texto)}</span></span></label>`).join("")}</div></details>` : ""}
     ${t.obs ? `<div class="small muted">${esc(t.obs)}</div>` : ""}
-    ${t.link ? `<a class="small lnk" href="${esc(t.link)}" target="_blank" rel="noopener">${ICON.link}Abrir link da entrega</a>` : ""}
+    ${safeUrl(t.link) ? `<a class="small lnk" href="${esc(safeUrl(t.link))}" target="_blank" rel="noopener">${ICON.link}Abrir link da entrega</a>` : ""}
     <div class="task-f"><button type="button" class="btn sm${fin ? " ghost" : ""}" data-task-all="${esc(t.id)}" data-v="${fin ? 0 : 1}">${fin ? ICON.undo + "Marcar como não concluída" : ICON.check + "Concluir tudo"}</button></div>
   </article>`;
 }
@@ -1135,8 +1171,8 @@ function field(f, v) {
   const list = f.datalist ? `<datalist id="${id}-dl">${f.datalist.map(o => `<option value="${esc(o)}">`).join("")}</datalist>` : "";
   return `<div class="${cls}"><label for="${id}">${esc(f.label)}${f.required ? " *" : ""}</label><input id="${id}" type="${asDate ? "date" : f.type || "text"}" value="${esc(asDate ? String(val).replace(/^(\d{2})\/(\d{2})\/(\d{4})$/, "$3-$2-$1") : val)}" ${f.datalist ? `list="${id}-dl"` : ""} ${f.type === "number" ? `step="${f.step || "any"}" inputmode="decimal"` : ""} autocomplete="off">${list}${help}</div>`;
 }
-function openForm({ title, fields, values = {}, onSave, onDelete, note }) {
-  formCtx = { fields, onSave, onDelete };
+function openForm({ title, fields, values = {}, onSave, onDelete, note, deleteNote }) {
+  formCtx = { fields, onSave, onDelete, deleteNote, warn: "" };
   dform.innerHTML = `<div class="dlg-h"><h2 id="dlg-title">${esc(title)}</h2><button type="button" class="btn ghost sm icon" data-close aria-label="Fechar">${ICON.x}</button></div>
     ${note ? `<p class="small muted" style="margin:0">${esc(note)}</p>` : ""}
     <div class="fgrid">${fields.map(f => field(f, values[f.id])).join("")}</div>
@@ -1153,8 +1189,9 @@ dform.addEventListener("click", async e => {
   if (del) {
     if (!del.dataset.armed) {
       del.dataset.armed = "1"; del.innerHTML = ICON.alert + "Confirmar exclusão";
+      if (formCtx.deleteNote) showFormErr(formCtx.deleteNote);
       // an armed delete that is ignored disarms itself, so a later stray click cannot confirm it
-      setTimeout(() => { if (del.isConnected && del.dataset.armed) { delete del.dataset.armed; del.innerHTML = ICON.trash + "Excluir"; } }, 4000);
+      setTimeout(() => { if (del.isConnected && del.dataset.armed) { delete del.dataset.armed; del.innerHTML = ICON.trash + "Excluir"; if (formCtx?.deleteNote) showFormErr(""); } }, formCtx.deleteNote ? 8000 : 4000);
       return;
     }
     try { await formCtx.onDelete(); dlg.close(); toast("Excluído"); } catch {}
@@ -1163,16 +1200,30 @@ dform.addEventListener("click", async e => {
 dform.addEventListener("submit", async e => {
   e.preventDefault();
   const vals = {};
+  $$(".fe", dform).forEach(x => x.remove());
+  $$("[aria-invalid]", dform).forEach(x => { x.removeAttribute("aria-invalid"); x.removeAttribute("aria-describedby"); });
+  showFormErr("");
   for (const f of formCtx.fields) {
     const el = $("#f-" + f.id);
     vals[f.id] = f.type === "checkbox" ? el.checked : f.type === "file" ? el.files[0] || null : el.value.trim();
-    if (f.required && !vals[f.id]) { $("#ferr").textContent = `Preencha “${f.label}”.`; el.focus(); return; }
+    if (f.required && !vals[f.id]) { fieldErr(el, `Preencha “${f.label}”.`); return; }
   }
   const btn = dform.querySelector("[type=submit]"); btn.disabled = true; btn.innerHTML = ICON.save + "Salvando…";
-  try { const err = await formCtx.onSave(vals); if (err) { $("#ferr").textContent = err; return; } dlg.close(); toast("Salvo"); }
-  catch (er) { $("#ferr").textContent = er && er.message && er.message !== "no db" ? er.message : "Não foi possível salvar."; }
+  try { const err = await formCtx.onSave(vals); if (err) { showFormErr(err); return; } dlg.close(); toast(formCtx.warn || "Salvo"); }
+  catch (er) { showFormErr(er && er.message && er.message !== "no db" ? er.message : "Não foi possível salvar."); }
   finally { btn.disabled = false; btn.innerHTML = ICON.save + "Salvar"; }
 });
+/* errors sit next to what caused them; on the phone sheet the sticky Cancel/Save footer would otherwise cover them */
+function fieldErr(el, msg) {
+  const fl = el.closest(".field, .chk") || el.parentElement;
+  const er = document.createElement("span"); er.className = "fe"; er.id = el.id + "-fe"; er.setAttribute("role", "alert"); er.textContent = msg;
+  fl.append(er); el.setAttribute("aria-invalid", "true"); el.setAttribute("aria-describedby", er.id);
+  el.focus(); fl.scrollIntoView({ block: "center", behavior: "auto" });
+}
+function showFormErr(msg) {
+  const e = $("#ferr"); if (!e) return; e.textContent = msg;
+  if (msg) e.scrollIntoView({ block: "center", behavior: "auto" });
+}
 /* phone bottom sheet: drag the header down or tap the dimmed area to dismiss, unless something was typed */
 const isSheet = () => matchMedia("(max-width: 560px)").matches;
 const snapForm = () => JSON.stringify($$(".fgrid input,.fgrid select,.fgrid textarea", dform).map(el => el.type === "checkbox" ? el.checked : el.type === "file" ? el.files.length : el.value));
@@ -1214,7 +1265,11 @@ if (window.visualViewport) {
   const sync = () => { const kb = vv.scale > 1.05 ? 0 : Math.max(0, Math.round(innerHeight - vv.height - vv.offsetTop)); root.style.setProperty("--kb", kb + "px"); root.toggleAttribute("data-kb", kb > 0); };
   vv.addEventListener("resize", sync); vv.addEventListener("scroll", sync);
 }
-function checkDate(v, label) { const d = parseDateInput(v); if (d === undefined) throw new Error(`${label}: use o formato dd/mm/aaaa.`); return d; }
+function checkDate(v, label) {
+  const d = parseDateInput(v); if (d !== undefined) return d;
+  const looks = /^\d{1,2}\/\d{1,2}(\/\d{2,4})?$|^\d{4}-\d{2}-\d{2}$/.test(String(v).trim());
+  throw new Error(looks ? `${label}: essa data não existe no calendário.` : `${label}: use o formato dd/mm/aaaa.`);
+}
 const discOptions = () => [["", "Geral"], ...sortBy(list("disciplinas"), d => d.nome || "").map(d => [d.id, d.nome])];
 
 /* --- disciplina --- */
@@ -1260,9 +1315,22 @@ function discForm(d) {
       { id: "recPartes", label: "Partes da recuperação", full: true, help: "Ex.: Prova escrita 0,6 + Prova oral 0,4 (vazio = nota única)" },
       { id: "recObs", label: "Observação da recuperação", full: true },
     ],
-    onDelete: d ? async () => { await delDoc("disciplinas", d.id); } : null,
+    // the subject's evaluations and absences go with it; its tasks stay, moved to "Geral"
+    onDelete: d ? async () => {
+      const all = c => RAW[c] || [];
+      await delDoc("disciplinas", d.id);
+      await Promise.allSettled([
+        ...all("avaliacoes").filter(a => a.disciplinaId === d.id).map(a => delDoc("avaliacoes", a.id)),
+        ...all("faltas").filter(f => f.disciplinaId === d.id).map(f => delDoc("faltas", f.id)),
+        ...all("tarefas").filter(t => t.disciplinaId === d.id).map(t => patchDoc("tarefas", t.id, { disciplinaId: "" })),
+      ]);
+    } : null,
+    deleteNote: d ? "As avaliações e faltas desta disciplina também serão apagadas. As tarefas ficam, como “Geral”." : "",
     onSave: async v => {
       const componentes = textToComps(v.comps);
+      { const ids = componentes.map(c => c.id.toUpperCase()), dup = ids.find((x, i) => ids.indexOf(x) !== i), res = ids.find(x => ["M", "R", "REC"].includes(x));
+        if (dup) return `A nota “${dup}” aparece duas vezes.`;
+        if (res) return `“${res}” é um nome reservado (M = média, R = recuperação). Use outro nome.`; }
       if (!componentes.length) return "Cadastre pelo menos uma nota.";
       const formula = { expressao: v.expressao, aprovacao: num(v.aprovacao) ?? 6, frequenciaMinima: num(v.freq), componentes,
         recuperacao: { ativa: v.recAtiva, min: num(v.recMin), max: num(v.recMax), expressao: v.recExpr || "(M+R)/2", aprovacao: num(v.recAprov), partes: textToParts(v.recPartes, "r"), obs: v.recObs || "" } };
@@ -1271,13 +1339,19 @@ function discForm(d) {
       if (v.recAtiva) { try { compile(formula.recuperacao.expressao); } catch (er) { return "Fórmula da recuperação: " + er.message; } }
       const doc = { ...(d ? stripMeta(d) : { notas: {}, origem: "Cadastro manual" }), nome: v.nome, apelido: v.apelido, cor: v.cor, codigo: v.codigo, professor: v.professor, formula };
       const id = await saveDoc("disciplinas", d?.id, doc);
-      // keep calendar in sync: one avaliação per dated component
+      // keep calendar in sync: one avaliação per dated component, and the ones the formula created for a grade
+      // that was removed or lost its date go away. Every write is tried, so one failure does not stop the rest
+      const own = (RAW.avaliacoes || []).filter(a => a.disciplinaId === id);
+      const jobs = [];
       for (const c of componentes) {
         if (!c.data) continue;
-        const ex = list("avaliacoes").find(a => a.disciplinaId === id && a.componente === c.id);
-        if (!ex) await saveDoc("avaliacoes", null, { disciplinaId: id, componente: c.id, titulo: c.id, tipo: "prova", data: c.data, origem: "Fórmula da disciplina" });
-        else if (ex.data !== c.data) await patchDoc("avaliacoes", ex.id, { data: c.data });
+        const ex = own.find(a => a.componente === c.id);
+        if (!ex) jobs.push(saveDoc("avaliacoes", null, { disciplinaId: id, componente: c.id, titulo: c.id, tipo: "prova", data: c.data, origem: "Fórmula da disciplina" }));
+        else if (ex.data !== c.data) jobs.push(patchDoc("avaliacoes", ex.id, { data: c.data }));
       }
+      for (const a of own) if (a.origem === "Fórmula da disciplina" && !componentes.some(c => c.data && c.id === a.componente)) jobs.push(delDoc("avaliacoes", a.id));
+      const failed = (await Promise.allSettled(jobs)).filter(r => r.status === "rejected").length;
+      if (failed) formCtx.warn = (`Disciplina salva, mas ${failed} avaliação(ões) do calendário não foram atualizadas. Salve de novo.`);
       ui.disc = id; store.set("disc", id); calcKey = "";
     }
   });
@@ -1382,6 +1456,7 @@ function taskForm(t) {
     onDelete: t ? async () => { await delDoc("tarefas", t.id); } : null,
     onSave: async v => {
       const prazo = checkDate(v.prazo, "Prazo");
+      if (v.link && !safeUrl(v.link)) return "Link: use um endereço que comece com http:// ou https://.";
       const old = t?.objetivos || [];
       const objetivos = v.objetivos.split("\n").map(s => s.trim()).filter(Boolean).map(texto => ({ texto, feito: !!old.find(o => o.texto === texto)?.feito }));
       const status = objetivos.length && objetivos.every(o => o.feito) ? "entregue" : (v.status === "entregue" && objetivos.length ? "fazendo" : v.status);
@@ -1420,7 +1495,7 @@ function eventForm(ev) {
       { id: "link", label: "Link", type: "url", full: true },
     ],
     onDelete: ev ? async () => { await delDoc("eventos", ev.id); } : null,
-    onSave: async v => { await saveDoc("eventos", ev?.id, { ...(ev ? stripMeta(ev) : { origem: "Manual" }), nome: v.nome, organizador: v.organizador, local: v.local, data: checkDate(v.data, "Data"), fim: checkDate(v.fim, "Termina em"), status: v.status, prazoInscricao: checkDate(v.prazoInscricao, "Inscrições até"), horasPrevistas: num(v.horasPrevistas), categoria: v.categoria, link: v.link }); }
+    onSave: async v => { if (v.link && !safeUrl(v.link)) return "Link: use um endereço que comece com http:// ou https://."; await saveDoc("eventos", ev?.id, { ...(ev ? stripMeta(ev) : { origem: "Manual" }), nome: v.nome, organizador: v.organizador, local: v.local, data: checkDate(v.data, "Data"), fim: checkDate(v.fim, "Termina em"), status: v.status, prazoInscricao: checkDate(v.prazoInscricao, "Inscrições até"), horasPrevistas: num(v.horasPrevistas), categoria: v.categoria, link: v.link }); }
   });
 }
 /* --- liga --- */
@@ -1693,6 +1768,7 @@ function renderPer() {
 }
 function setPer(id) {
   if (id === ui.per) return;
+  flushGrades();
   ui.per = id; store.set("per", id); ui.disc = null;
   applyPeriod(); renderAll();
   toast(`Período ${id}`);
@@ -1720,7 +1796,23 @@ document.addEventListener("pointerdown", e => { if (!$("#per-menu").hidden && !e
 document.addEventListener("click", e => { const g = e.target.closest("[data-per-go]"); if (g) setPer(g.dataset.perGo); });
 
 /* ---------- boot ---------- */
-$("#today-label").textContent = `${WD[TODAY.getDay()]}, ${pad(TODAY.getDate())} de ${MES[TODAY.getMonth()]}`;
+const setTodayLabel = () => { $("#today-label").textContent = `${WD[TODAY.getDay()]}, ${pad(TODAY.getDate())} de ${MES[TODAY.getMonth()]}`; };
+setTodayLabel();
+// past midnight (tab brought back, or left open), "today" moves on: Hoje, KPIs and the "Faltei" window follow
+function refreshToday() {
+  const d = new Date(); d.setHours(0, 0, 0, 0);
+  if (iso(d) !== TODAY_ISO) {
+    const wasToday = ui.selDay === TODAY_ISO;
+    TODAY = d; TODAY_ISO = iso(d);
+    if (wasToday) { ui.selDay = TODAY_ISO; ui.month = new Date(d.getFullYear(), d.getMonth(), 1); }
+    setTodayLabel(); schedule();
+  }
+  const next = new Date(d); next.setDate(next.getDate() + 1);
+  clearTimeout(refreshToday.t); refreshToday.t = setTimeout(refreshToday, next - new Date() + 1000);
+}
+refreshToday();
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshToday(); });
+addEventListener("focus", refreshToday);
 setTab(location.hash.slice(1) || "hoje");
 renderAll();
 
